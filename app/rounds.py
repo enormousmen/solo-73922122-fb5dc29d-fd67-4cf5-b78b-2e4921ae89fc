@@ -15,6 +15,22 @@
   客户端携带 step_no 重试时直接返回已记录结果，不会重复执行。
 * 每组执行包在独立 SAVEPOINT 中，任何一步失败都记录数据库给出的原因，
   回滚到保存点后快照事务仍然有效，后续步骤可以继续；但整轮不再给比较结论。
+
+续接自定义组（``reconnect_custom``）
+------------------------------------
+强制自定义组的长连接可能在两步之间断开（如对端重启、被 ``pg_terminate_backend``
+回收）。续接时：
+
+* 默认组的连接、预备语句与已执行次数**原样保留**，已跑步骤仍可在历史中查询；
+* 新会话在默认组事务仍然存活的前提下，重新 ``SET TRANSACTION SNAPSHOT`` 回
+  轮次开始时导出的**同一份快照**并重新 PREPARE 同名预备语句，
+  因此续接后两组仍读同一份快照，期间补录的包裹对两组都不可见；
+* 新会话完整准备好之后才替换引用并释放旧会话；准备过程中任一步失败都会
+  给出数据库原因、旧进度完全保留，可再次重试；
+* 若默认组也已失去原会话（快照不再可用），无法重建同快照会话，
+  接口返回 409，提示另开一轮；
+* 轮次锁串行化所有操作：续接若碰上正在执行的步骤会等其结束，该步仍使用
+  原来的两条连接，续接只影响下一步。
 """
 from __future__ import annotations
 
@@ -36,6 +52,10 @@ from .explain import parse_explain
 
 DEFAULT_STATEMENT = "replay_default"
 CUSTOM_STATEMENT = "replay_custom"
+
+#: 组会话状态
+STATE_READY = "ready"          # 会话正常可用
+STATE_BROKEN = "broken"        # 会话已断开，等待续接（仅 custom 可续接）
 
 
 class RoundError(Exception):
@@ -136,60 +156,318 @@ class Round:
 
         self.snapshot_id: str | None = None
         self.snapshot_total: int | None = None
-        self.default_pid: int | None = None
-        self.custom_pid: int | None = None
 
+        # 两条长连接及其会话元数据。custom 组支持断开后续接。
         self._conn_default = None
         self._conn_custom = None
+        self.default_pid: int | None = None
+        self.custom_pid: int | None = None
+        self.default_state: str = STATE_READY
+        self.custom_state: str = STATE_READY
+        self.default_generation: int = 1
+        self.custom_generation: int = 1
+        self.custom_reconnect_count: int = 0
+        # 续接 / 断连事件，供页面与 API 追溯（只保留最近 20 条）
+        self.session_events: list[dict[str, Any]] = []
+
         self._init_connections()
+
+    # ------------------------------------------------------------- internal
+    def _record_event(self, kind: str, detail: str, **extra: Any) -> None:
+        event = {
+            "at": time.time(),
+            "kind": kind,
+            "detail": detail,
+        }
+        event.update(extra)
+        self.session_events.append(event)
+        del self.session_events[:-20]
+
+    def _open_default_connection(self) -> Any:
+        """建立默认组会话：只读 RR 事务 + 导出快照 + PREPARE。"""
+        d = db.connect()
+        d.execute("SET max_parallel_workers_per_gather = 0")
+        d.execute("SET jit = off")
+        d.execute("SET plan_cache_mode = auto")
+        d.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if self.snapshot_total is None:
+            self.snapshot_total = int(
+                d.execute("SELECT count(*) FROM packages").fetchone()[0]
+            )
+        if self.snapshot_id is None:
+            self.snapshot_id = d.execute(
+                "SELECT pg_export_snapshot()"
+            ).fetchone()[0]
+        self.default_pid = d.execute("SELECT pg_backend_pid()").fetchone()[0]
+        d.execute(PREPARE_DEFAULT_SQL)
+        return d
+
+    def _open_custom_connection(self) -> tuple[Any, int]:
+        """建立自定义组会话：加入轮次共享快照 + PREPARE 同名预备语句。
+
+        必须在默认组事务（快照持有者）仍然存活时调用。
+        返回 ``(connection, backend_pid)``；准备过程不修改实例上的
+        ``custom_pid``，只有续接成功、替换引用时才更新，保证准备失败后
+        页面仍显示旧会话信息。
+        """
+        if not self.snapshot_id:
+            raise RoundInitError("轮次快照不存在，无法续接自定义组")
+        k = db.connect()
+        k.execute("SET max_parallel_workers_per_gather = 0")
+        k.execute("SET jit = off")
+        k.execute("SET plan_cache_mode = force_custom_plan")
+        k.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        k.execute(
+            sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
+                sql.Literal(self.snapshot_id)
+            )
+        )
+        pid = k.execute("SELECT pg_backend_pid()").fetchone()[0]
+        k.execute(PREPARE_CUSTOM_SQL)
+        return k, pid
 
     # ------------------------------------------------------------------ setup
     def _init_connections(self) -> None:
         try:
-            d = db.connect()
-            self._conn_default = d
-            d.execute("SET max_parallel_workers_per_gather = 0")
-            d.execute("SET jit = off")
-            d.execute("SET plan_cache_mode = auto")
-            d.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            self.snapshot_total = int(
-                d.execute("SELECT count(*) FROM packages").fetchone()[0]
-            )
-            self.snapshot_id = d.execute("SELECT pg_export_snapshot()").fetchone()[0]
-            self.default_pid = d.execute("SELECT pg_backend_pid()").fetchone()[0]
-            d.execute(PREPARE_DEFAULT_SQL)
-
-            k = db.connect()
-            self._conn_custom = k
-            k.execute("SET max_parallel_workers_per_gather = 0")
-            k.execute("SET jit = off")
-            k.execute("SET plan_cache_mode = force_custom_plan")
-            k.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            k.execute(
-                sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
-                    sql.Literal(self.snapshot_id)
-                )
-            )
-            self.custom_pid = k.execute("SELECT pg_backend_pid()").fetchone()[0]
-            k.execute(PREPARE_CUSTOM_SQL)
+            self._conn_default = self._open_default_connection()
+            try:
+                self._conn_custom, self.custom_pid = self._open_custom_connection()
+            except Exception:
+                # 自定义组初始化失败时连带关闭默认组，整体重试由 manager 负责
+                self._close_quietly(self._conn_default)
+                self._conn_default = None
+                raise
         except Exception as exc:  # noqa: BLE001
             self.close()
             raise RoundInitError(f"初始化重放轮次失败：{exc}") from exc
 
+    @staticmethod
+    def _close_quietly(conn: Any) -> None:
+        if conn is None:
+            return
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
     def close(self) -> None:
-        for conn in (self._conn_default, self._conn_custom):
-            if conn is None:
-                continue
+        with self.lock:
+            self._close_quietly(self._conn_default)
+            self._close_quietly(self._conn_custom)
+            self._conn_default = None
+            self._conn_custom = None
+
+    # ------------------------------------------------------- session health
+    def _probe(self, conn: Any) -> bool:
+        """轻量探测会话是否仍然可用（调用方持有锁）。"""
+        if conn is None:
+            return False
+        try:
+            conn.execute("SELECT 1").fetchone()
+            return True
+        except Exception:  # noqa: BLE001 - 任何异常都视为会话已失效
+            return False
+
+    def refresh_states(self) -> dict[str, str]:
+        """探测两条长连接并更新状态，返回 ``{"default": ..., "custom": ...}``。"""
+        with self.lock:
+            if self.default_state != STATE_BROKEN and not self._probe(
+                self._conn_default
+            ):
+                self.default_state = STATE_BROKEN
+                self._record_event(
+                    "default_broken", "默认组长连接探测失败，原会话已不可用"
+                )
+            if self.custom_state != STATE_BROKEN and not self._probe(
+                self._conn_custom
+            ):
+                self.custom_state = STATE_BROKEN
+                self._record_event(
+                    "custom_broken", "强制自定义组长连接探测失败，等待续接"
+                )
+            return {
+                "default": self.default_state,
+                "custom": self.custom_state,
+            }
+
+    def mark_custom_broken(self, reason: str) -> None:
+        """显式标记自定义组会话断开（演示用 pg_terminate_backend 后调用）。"""
+        with self.lock:
+            if self.custom_state == STATE_BROKEN:
+                return
+            self.custom_state = STATE_BROKEN
+            self._record_event("custom_broken", reason)
+
+    def terminate_custom_backend(self) -> dict[str, Any]:
+        """通过另一条短连接终止自定义组后端，模拟长连接在两步之间断开。
+
+        依赖 PostgreSQL 向目标后端发送 SIGTERM；若运行环境禁止信号
+        （受限沙箱里 ``pg_terminate_backend`` 会返回 false 并在日志写
+        "could not send signal ... Permission denied"），抛出冲突并提示
+        改用 :meth:`force_close_custom` 之类的本地断连模拟。
+        """
+        with self.lock:
+            if self.custom_state == STATE_BROKEN:
+                raise RoundConflict("自定义组会话已经断开，请直接续接或重试")
+            pid = self.custom_pid
+            if not pid:
+                raise RoundConflict("自定义组没有可用的后端 PID", 503)
+            conn = db.connect()
             try:
-                conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
+                row = conn.execute(
+                    "SELECT pg_terminate_backend(%s)", (pid,)
+                ).fetchone()
+                terminated = bool(row and row[0])
+            finally:
                 conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self._conn_default = None
-        self._conn_custom = None
+            if not terminated:
+                raise RoundConflict(
+                    "数据库未能终止自定义组后端（pg_terminate_backend 返回 false，"
+                    "通常是当前运行环境禁止进程间信号）；无法用该方式模拟断连。",
+                    503,
+                )
+            # 被终止的本地连接对象尽快释放，避免后续误用
+            old = self._conn_custom
+            self._conn_custom = None
+            self._close_quietly(old)
+            self.custom_state = STATE_BROKEN
+            self._record_event(
+                "custom_broken",
+                f"演示：已终止自定义组后端进程 PID {pid}，长连接在两步之间断开",
+                backend_pid=pid,
+            )
+            return {
+                "terminated": terminated,
+                "backend_pid": pid,
+                "custom_state": self.custom_state,
+            }
+
+    def force_close_custom(self, reason: str | None = None) -> dict[str, Any]:
+        """本地直接关闭自定义组连接，模拟长连接在两步之间断开。
+
+        与 :meth:`terminate_custom_backend` 的服务端信号路径不同，这条路径
+        不依赖 kill(2)，用于不允许进程信号的受限环境 / 自动化测试；
+        Docker 演示仍走页面上的“模拟自定义组断连（终止后端）”。
+        """
+        with self.lock:
+            if self.custom_state == STATE_BROKEN:
+                raise RoundConflict("自定义组会话已经断开，请直接续接或重试")
+            old_pid = self.custom_pid
+            old = self._conn_custom
+            self._conn_custom = None
+            self._close_quietly(old)
+            self.custom_state = STATE_BROKEN
+            detail = reason or (
+                f"自定义组长连接（PID {old_pid}）已在本地关闭，模拟两步之间断开"
+            )
+            self._record_event("custom_broken", detail, backend_pid=old_pid)
+            return {
+                "terminated": False,
+                "backend_pid": old_pid,
+                "custom_state": self.custom_state,
+            }
+
+    def force_close_default(self, reason: str | None = None) -> dict[str, Any]:
+        """本地直接关闭默认组连接（模拟快照持有者丢失），仅供测试 / 演练。"""
+        with self.lock:
+            old_pid = self.default_pid
+            old = self._conn_default
+            self._conn_default = None
+            self._close_quietly(old)
+            self.default_state = STATE_BROKEN
+            detail = reason or (
+                f"默认组长连接（PID {old_pid}）已在本地关闭，共享快照随之失效"
+            )
+            self._record_event("default_broken", detail, backend_pid=old_pid)
+            return {"backend_pid": old_pid, "default_state": self.default_state}
+
+    # ----------------------------------------------------------- reconnect
+    def reconnect_custom(self) -> dict[str, Any]:
+        """续接强制自定义组：新建同快照会话，就绪后再替换并释放旧会话。
+
+        :returns: 续接结果 dict（含新旧 PID、代际与事件）
+        :raises RoundConflict: 默认组会话也失效 / 已跑完 / 当前会话仍正常等
+        :raises RoundInitError: 新会话准备失败（旧进度保留，可重试）
+        """
+        with self.lock:
+            if len(self.steps) >= self.total:
+                raise RoundConflict("本轮所有步骤都已执行完，无需续接")
+            if self.custom_state == STATE_READY and self._probe(self._conn_custom):
+                raise RoundConflict("自定义组会话当前正常，无需续接")
+
+            # 快照由默认组事务持有；默认组也丢了就无法重建同快照会话
+            if self.default_state == STATE_BROKEN or not self._probe(
+                self._conn_default
+            ):
+                self.default_state = STATE_BROKEN
+                self._record_event(
+                    "reconnect_blocked",
+                    "续接被拒绝：默认组原会话也已失效，共享快照无法重建",
+                )
+                raise RoundConflict(
+                    "默认组的原会话也已断开，轮次开始时的共享快照无法重建，"
+                    "不能在同轮续接；请另开一轮重放。",
+                    409,
+                )
+
+            old_pid = self.custom_pid
+            old_generation = self.custom_generation
+            new_conn: Any = None
+            new_pid: int | None = None
+            try:
+                # 1) 先在全新会话里完成全部准备工作；此阶段不动现有引用，
+                #    也不覆盖 custom_pid，失败时页面仍显示旧会话信息
+                new_conn, new_pid = self._open_custom_connection()
+                # 2) 再做一次只读校验，确认新会话看到的仍是同一份快照
+                total_now = int(
+                    new_conn.execute("SELECT count(*) FROM packages").fetchone()[0]
+                )
+                if total_now != int(self.snapshot_total):
+                    raise RoundInitError(
+                        "新会话快照校验失败：快照内包裹总数 "
+                        f"{self.snapshot_total} 与新会话读到的 {total_now} 不一致"
+                    )
+            except Exception as exc:  # noqa: BLE001 - 准备失败要保留现场并提示原因
+                self._close_quietly(new_conn)
+                reason = f"续接自定义组失败，原进度已保留，可重试：{exc}"
+                self._record_event(
+                    "reconnect_failed",
+                    reason,
+                    old_backend_pid=old_pid,
+                    sqlstate=getattr(exc, "sqlstate", None),
+                )
+                raise RoundInitError(reason) from exc
+
+            # 3) 新会话就绪后才替换引用，并释放旧会话
+            old_conn = self._conn_custom
+            self._conn_custom = new_conn
+            self.custom_pid = new_pid
+            self.custom_state = STATE_READY
+            self.custom_generation = old_generation + 1
+            self.custom_reconnect_count += 1
+            self._close_quietly(old_conn)
+            self._record_event(
+                "custom_reconnected",
+                f"自定义组已续接：旧会话 PID {old_pid}（第 {old_generation} 代）"
+                f" 替换为新会话 PID {new_pid}（第 {self.custom_generation} 代），"
+                "仍使用轮次开始时的同一份快照",
+                old_backend_pid=old_pid,
+                backend_pid=new_pid,
+                generation=self.custom_generation,
+            )
+            return {
+                "ok": True,
+                "old_backend_pid": old_pid,
+                "backend_pid": new_pid,
+                "generation": self.custom_generation,
+                "reconnect_count": self.custom_reconnect_count,
+                "snapshot_id": self.snapshot_id,
+                "snapshot_total": self.snapshot_total,
+            }
 
     # ----------------------------------------------------------------- steps
     def execute_step(
@@ -213,6 +491,32 @@ class Round:
                     )
             if done >= self.total:
                 raise RoundConflict("本轮所有站点都已执行完，请开启新一轮")
+
+            # 断连保护：会话失效时不产生“失败步骤”，先提示续接 / 另开一轮
+            if self.default_state == STATE_BROKEN or not self._probe(
+                self._conn_default
+            ):
+                self.default_state = STATE_BROKEN
+                self._record_event(
+                    "step_blocked", "默认组会话已断开，步骤未执行"
+                )
+                raise RoundConflict(
+                    "默认组的原会话已断开，共享快照无法在同轮恢复，"
+                    "请另开一轮重放。",
+                    409,
+                )
+            if self.custom_state == STATE_BROKEN or not self._probe(
+                self._conn_custom
+            ):
+                self.custom_state = STATE_BROKEN
+                self._record_event(
+                    "step_blocked", "自定义组会话已断开，步骤未执行，等待续接"
+                )
+                raise RoundConflict(
+                    "强制自定义组的长连接已断开，请先在轮次页“续接自定义组”，"
+                    "再从下一步继续；已执行步骤的历史不受影响。",
+                    409,
+                )
 
             step = self._run_step(done + 1, self.raw_sites[done])
             self.steps.append(step)
@@ -268,6 +572,22 @@ class Round:
             self._conn_custom, CUSTOM_STATEMENT, "c", step_no, raw_site
         )
 
+        # 执行过程中若连接被回收，及时把组状态标记为断开
+        if default_result["status"] == "error" and not self._probe(
+            self._conn_default
+        ):
+            self.default_state = STATE_BROKEN
+            self._record_event(
+                "default_broken", f"第 {step_no} 步执行后默认组会话不可用"
+            )
+        if custom_result["status"] == "error" and not self._probe(
+            self._conn_custom
+        ):
+            self.custom_state = STATE_BROKEN
+            self._record_event(
+                "custom_broken", f"第 {step_no} 步执行后自定义组会话不可用"
+            )
+
         site_value: int | None
         try:
             site_value = int(raw_site)
@@ -304,6 +624,10 @@ class Round:
             "custom": custom_result,
             "default_more_blocks": default_more,
             "block_difference": delta,
+            # 记录该步实际使用的会话代际，证明“正在执行的步骤仍用原连接，
+            # 下一步才用新会话”
+            "default_generation": self.default_generation,
+            "custom_generation": self.custom_generation,
         }
 
     # ------------------------------------------------------------ conclusion
@@ -424,14 +748,22 @@ class Round:
                         "plan_cache_mode": "auto（PostgreSQL 默认策略）",
                         "backend_pid": self.default_pid,
                         "long_lived_connection": True,
+                        "connection_state": self.default_state,
+                        "generation": self.default_generation,
+                        "reconnectable": False,
                     },
                     "custom": {
                         "prepared_statement": CUSTOM_STATEMENT,
                         "plan_cache_mode": "force_custom_plan（强制自定义计划）",
                         "backend_pid": self.custom_pid,
                         "long_lived_connection": True,
+                        "connection_state": self.custom_state,
+                        "generation": self.custom_generation,
+                        "reconnectable": True,
+                        "reconnect_count": self.custom_reconnect_count,
                     },
                 },
+                "session_events": list(self.session_events),
                 "conclusion": conclusion,
                 "conclusion_state": conclusion_state,
                 "conclusion_message": message,

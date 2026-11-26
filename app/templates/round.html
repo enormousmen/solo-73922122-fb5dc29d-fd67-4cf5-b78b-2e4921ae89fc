@@ -25,15 +25,25 @@
       <code id="snapshot-id">{{ r.snapshot_id }}</code>
       <span class="muted">快照内包裹总数 <b id="snapshot-total">{{ r.snapshot_total }}</b></span>
     </div>
-    <div class="meta-box">
+    <div class="meta-box" id="meta-default">
       <span class="meta-label">默认组长连接 / 预备语句</span>
-      <span>PID {{ r.groups.default.backend_pid }} · <code>{{ r.groups.default.prepared_statement }}</code></span>
-      <span class="muted">{{ r.groups.default.plan_cache_mode }}</span>
+      <span>PID {{ r.groups.default.backend_pid }} · <code>{{ r.groups.default.prepared_statement }}</code>
+        <span class="conn-badge conn-{{ r.groups.default.connection_state }}" data-testid="default-conn-state">
+          {{ '会话正常' if r.groups.default.connection_state == 'ready' else '会话已断开' }}
+        </span>
+      </span>
+      <span class="muted">{{ r.groups.default.plan_cache_mode }} · 第 {{ r.groups.default.generation }} 代会话</span>
     </div>
-    <div class="meta-box">
+    <div class="meta-box" id="meta-custom">
       <span class="meta-label">自定义组长连接 / 预备语句</span>
-      <span>PID {{ r.groups.custom.backend_pid }} · <code>{{ r.groups.custom.prepared_statement }}</code></span>
-      <span class="muted">{{ r.groups.custom.plan_cache_mode }}</span>
+      <span>PID <span id="custom-pid">{{ r.groups.custom.backend_pid }}</span> · <code>{{ r.groups.custom.prepared_statement }}</code>
+        <span class="conn-badge conn-{{ r.groups.custom.connection_state }}" id="custom-conn-state"
+              data-testid="custom-conn-state" data-state="{{ r.groups.custom.connection_state }}">
+          {{ '会话正常' if r.groups.custom.connection_state == 'ready' else '会话已断开' }}
+        </span>
+      </span>
+      <span class="muted">{{ r.groups.custom.plan_cache_mode }} · 第 <span id="custom-generation">{{ r.groups.custom.generation }}</span> 代会话 ·
+        已续接 <b id="custom-reconnect-count">{{ r.groups.custom.reconnect_count }}</b> 次</span>
     </div>
     <div class="meta-box drift-box">
       <span class="meta-label">网页实时已提交包裹数</span>
@@ -42,6 +52,44 @@
       </span>
       <span class="muted">补录并提交后该值增长，但本重放快照不变</span>
     </div>
+  </div>
+
+  <div class="session-panel card-inner" id="sessions" data-testid="session-panel">
+    <div class="session-panel-head">
+      <h2>组会话与续接</h2>
+      <span class="muted">自定义组在两步之间断开时，可续接一个仍读取本轮同一份快照的新会话</span>
+    </div>
+    <div class="action-bar session-actions">
+      <form method="post" action="{{ url_for('pages.form_reconnect_custom', round_id=r.id) }}" id="reconnect-form">
+        <button type="submit" class="btn btn-accent" id="reconnect-custom"
+                data-testid="reconnect-custom"
+                {% if r.finished %}disabled{% endif %}>续接自定义组</button>
+      </form>
+      <form method="post" action="{{ url_for('pages.form_simulate_custom_disconnect', round_id=r.id) }}" id="disconnect-form">
+        <button type="submit" class="btn btn-danger-ghost" id="simulate-disconnect"
+                data-testid="simulate-disconnect"
+                {% if r.finished or r.groups.custom.connection_state == 'broken' %}disabled{% endif %}>
+          模拟自定义组断连（终止后端）
+        </button>
+      </form>
+      <button type="button" class="btn btn-ghost" id="refresh-sessions">刷新会话状态</button>
+      <span class="muted session-hint" id="session-hint">
+        {% if r.groups.custom.connection_state == 'broken' %}
+          自定义组会话已断开：先续接，再从下一步继续；已执行步骤与默认组进度不受影响。
+        {% elif r.groups.default.connection_state == 'broken' %}
+          默认组原会话也已断开：共享快照无法在同轮恢复，请另开一轮。
+        {% else %}
+          两条长连接均正常；续接只在自定义组断开后可用，准备失败可重试。
+        {% endif %}
+      </span>
+    </div>
+    <ul class="session-events" id="session-events" data-testid="session-events">
+      {% for ev in r.session_events %}
+        <li><span class="ev-kind ev-{{ ev.kind }}">{{ ev.kind }}</span><span>{{ ev.detail }}</span></li>
+      {% else %}
+        <li class="muted">暂无断连 / 续接事件。</li>
+      {% endfor %}
+    </ul>
   </div>
 
   <div class="action-bar">

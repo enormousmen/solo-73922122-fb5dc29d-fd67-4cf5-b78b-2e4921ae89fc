@@ -151,6 +151,10 @@
         (s.status === "error"
           ? '<span class="tag tag-error">执行失败</span>'
           : '<span class="tag tag-ok">两组均执行成功</span>') +
+        (s.custom_generation && s.custom_generation > 1
+          ? '<span class="tag tag-session" data-testid="step-custom-generation">自定义组第 ' +
+            esc(s.custom_generation) + " 代会话</span>"
+          : "") +
         "</div>";
       if (s.default_more_blocks) {
         html += '<span class="badge badge-more" data-testid="more-badge">▲ 默认组访问更多共享块（多 ' +
@@ -193,9 +197,15 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(stepNo ? { step_no: stepNo } : {})
       }).then(function (r) {
-        if (r.status === 409) { window.location.reload(); throw new Error("conflict"); }
-        return r.json();
-      }).then(function (j) {
+        return r.json().then(function (j) { return { status: r.status, j: j }; });
+      }).then(function (x) {
+        if (x.status === 409) {
+          // 顺序冲突或会话断开：刷新页面状态并把服务端原因提示给值班员
+          if (x.j && x.j.error) alert(x.j.error);
+          window.location.reload();
+          throw new Error("conflict");
+        }
+        var j = x.j;
         if (!j.ok) throw new Error(j.error || "step failed");
         // 幂等重放时该步已在页面中，不重复插入
         if (!j.replayed && !document.getElementById("step-" + j.step.step_no)) {
@@ -239,6 +249,117 @@
           });
         }
         tick();
+      });
+    }
+
+    /* ---------------- 组会话：断连模拟 / 续接 / 状态刷新 ---------------- */
+    var reconnectForm = document.getElementById("reconnect-form");
+    var reconnectBtn = document.getElementById("reconnect-custom");
+    var disconnectForm = document.getElementById("disconnect-form");
+    var disconnectBtn = document.getElementById("simulate-disconnect");
+    var refreshSessionsBtn = document.getElementById("refresh-sessions");
+    var customStateEl = document.getElementById("custom-conn-state");
+    var customPidEl = document.getElementById("custom-pid");
+    var customGenEl = document.getElementById("custom-generation");
+    var customCountEl = document.getElementById("custom-reconnect-count");
+    var sessionHintEl = document.getElementById("session-hint");
+    var eventsEl = document.getElementById("session-events");
+
+    function postJson(url) {
+      return fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      }).then(function (r) {
+        return r.json().then(function (j) { return { status: r.status, j: j }; });
+      });
+    }
+
+    function renderEvents(round) {
+      if (!eventsEl || !round.session_events) return;
+      if (!round.session_events.length) {
+        eventsEl.innerHTML = '<li class="muted">暂无断连 / 续接事件。</li>';
+        return;
+      }
+      eventsEl.innerHTML = round.session_events.map(function (ev) {
+        return "<li><span class=\"ev-kind ev-" + esc(ev.kind) + "\">" +
+          esc(ev.kind) + "</span><span>" + esc(ev.detail) + "</span></li>";
+      }).join("");
+    }
+
+    function renderSessionState(round) {
+      var c = round.groups.custom;
+      var d = round.groups.default;
+      if (customStateEl) {
+        customStateEl.setAttribute("data-state", c.connection_state);
+        customStateEl.className = "conn-badge conn-" + c.connection_state;
+        customStateEl.textContent = c.connection_state === "ready" ? "会话正常" : "会话已断开";
+      }
+      if (customPidEl) customPidEl.textContent = c.backend_pid;
+      if (customGenEl) customGenEl.textContent = c.generation;
+      if (customCountEl) customCountEl.textContent = c.reconnect_count;
+      if (reconnectBtn) reconnectBtn.disabled = !!round.finished;
+      if (disconnectBtn) {
+        disconnectBtn.disabled = !!round.finished || c.connection_state === "broken";
+      }
+      if (sessionHintEl) {
+        if (d.connection_state === "broken") {
+          sessionHintEl.textContent = "默认组原会话也已断开：共享快照无法在同轮恢复，请另开一轮。";
+        } else if (c.connection_state === "broken") {
+          sessionHintEl.textContent = "自定义组会话已断开：先续接，再从下一步继续；已执行步骤与默认组进度不受影响。";
+        } else {
+          sessionHintEl.textContent = "两条长连接均正常；续接只在自定义组断开后可用，准备失败可重试。";
+        }
+      }
+      renderEvents(round);
+    }
+
+    if (disconnectForm) {
+      disconnectForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+        disconnectBtn.disabled = true;
+        postJson("/api/rounds/" + encodeURIComponent(roundId) + "/simulate-custom-disconnect")
+          .then(function (x) {
+            if (!x.j.ok) throw new Error(x.j.error || "disconnect failed");
+            renderSessionState(x.j.round);
+          })
+          .catch(function (err) {
+            disconnectBtn.disabled = false;
+            alert("模拟断连失败：" + err.message);
+          });
+      });
+    }
+
+    if (reconnectForm) {
+      reconnectForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+        reconnectBtn.disabled = true;
+        postJson("/api/rounds/" + encodeURIComponent(roundId) + "/reconnect-custom")
+          .then(function (x) {
+            if (!x.j.ok) throw new Error(x.j.error || "reconnect failed");
+            renderSessionState(x.j.round);
+          })
+          .catch(function (err) {
+            alert(err.message);
+            // 失败后刷新一次，让事件列表（reconnect_failed）与按钮状态更新；进度仍保留
+            return postJson("/api/rounds/" + encodeURIComponent(roundId) + "/refresh-sessions")
+              .then(function (x2) { if (x2.j.ok) renderSessionState(x2.j.round); })
+              .catch(function () {});
+          })
+          .then(function () {
+            if (reconnectBtn) reconnectBtn.disabled = false;
+          })
+          .catch(function () {});
+      });
+    }
+
+    if (refreshSessionsBtn) {
+      refreshSessionsBtn.addEventListener("click", function () {
+        postJson("/api/rounds/" + encodeURIComponent(roundId) + "/refresh-sessions")
+          .then(function (x) {
+            if (x.j.ok) renderSessionState(x.j.round);
+          })
+          .catch(function (err) { alert("刷新会话状态失败：" + err.message); });
       });
     }
 

@@ -61,6 +61,9 @@
       {% else %}
         <span class="tag tag-ok">两组均执行成功</span>
       {% endif %}
+      {% if s.custom_generation and s.custom_generation > 1 %}
+        <span class="tag tag-session" data-testid="step-custom-generation">自定义组第 {{ s.custom_generation }} 代会话</span>
+      {% endif %}
     </div>
     {% if s.default_more_blocks %}
       <span class="badge badge-more" data-testid="more-badge">

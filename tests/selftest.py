@@ -16,6 +16,8 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import create_app  # noqa: E402
+from app import db  # noqa: E402
+from app.rounds import manager  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -156,6 +158,154 @@ def main() -> int:
           rd5["has_failure"] and rd5["conclusion"] is None
           and rd5["conclusion_state"] == "withheld")
     check("给出不出结论的中文说明", "整轮不给比较结论" in rd5["conclusion_message"])
+
+    section("续接自定义组：断连 -> 同快照续接 -> 从下一步继续")
+    rid6 = c.post("/api/rounds", json={"sites": [1, 1, 10, 10, 10]}).get_json()["round"]["id"]
+    rnd6 = manager.get(rid6)
+    # 先跑两步（第 1、2 步均为热站 1）
+    c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 1})
+    c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 2})
+    before = c.get(f"/api/rounds/{rid6}").get_json()["round"]
+    old_custom_pid = before["groups"]["custom"]["backend_pid"]
+    default_pid = before["groups"]["default"]["backend_pid"]
+    snapshot_id = before["snapshot_id"]
+    snapshot_total = before["snapshot_total"]
+    check("初始两组会话均 ready 且为第 1 代",
+          before["groups"]["custom"]["connection_state"] == "ready"
+          and before["groups"]["custom"]["generation"] == 1
+          and before["groups"]["default"]["generation"] == 1)
+
+    # 会话健康时续接应被拒绝
+    healthy = c.post(f"/api/rounds/{rid6}/reconnect-custom")
+    check("会话正常时续接 -> 409", healthy.status_code == 409)
+
+    # 续接前补录一件包裹：续接后的新会话也必须看不到它
+    intake = c.post("/api/packages", json={"site_no": 10, "sender": "reconnect-test"})
+    check("续接前补录包裹 201", intake.status_code == 201)
+    # 冷站 10 在快照内的待分拣行数（预置 12 行；补录的 1 件在快照外）
+    probe = db.connect()
+    try:
+        live_cold = probe.execute(
+            "SELECT count(*) FROM packages WHERE site_no=10 AND status='pending'"
+        ).fetchone()[0]
+    finally:
+        probe.close()
+    rows_snapshot = live_cold - 1
+
+    # 模拟自定义组在两步之间断开（本地关闭连接，不依赖进程信号）
+    disc_info = rnd6.force_close_custom()
+    disc_round = c.get(f"/api/rounds/{rid6}").get_json()["round"]
+    check("本地断连后状态变 broken 且记录旧 PID",
+          disc_info["custom_state"] == "broken"
+          and disc_round["groups"]["custom"]["connection_state"] == "broken"
+          and disc_round["groups"]["custom"]["backend_pid"] == old_custom_pid)
+    # 信号路径在允许 kill(2) 的环境返回 200；受限沙箱返回明确 503，不允许假成功
+    sig = c.post(f"/api/rounds/{rid6}/simulate-custom-disconnect")
+    check("已断开时信号模拟接口返回 409（状态优先）", sig.status_code == 409)
+    # 断开后直接执行下一步 -> 409，且不产生失败步骤、历史仍是 2 步
+    blocked = c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 3})
+    check("断连后执行步骤被 409 拦截且提示先续接",
+          blocked.status_code == 409 and "续接" in blocked.get_json()["error"]
+          and len(c.get(f"/api/rounds/{rid6}").get_json()["round"]["steps"]) == 2)
+
+    # 续接：新会话准备好后替换
+    rec = c.post(f"/api/rounds/{rid6}/reconnect-custom").get_json()
+    check("续接成功且为第 2 代会话、PID 变化",
+          rec["ok"] and rec["reconnect"]["generation"] == 2
+          and rec["reconnect"]["backend_pid"] != old_custom_pid
+          and rec["reconnect"]["reconnect_count"] == 1)
+    after = c.get(f"/api/rounds/{rid6}").get_json()["round"]
+    check("续接后自定义组恢复 ready，默认组连接/PID/代际完全保留",
+          after["groups"]["custom"]["connection_state"] == "ready"
+          and after["groups"]["default"]["backend_pid"] == default_pid
+          and after["groups"]["default"]["generation"] == 1)
+    check("续接后仍是轮次开始时的同一份快照",
+          after["snapshot_id"] == snapshot_id and after["snapshot_total"] == snapshot_total)
+    check("续接事件已记录到 session_events",
+          any(ev["kind"] == "custom_reconnected" for ev in after["session_events"])
+          and any(ev["kind"] == "custom_broken" for ev in after["session_events"]))
+
+    # 续接后从下一步（第 3 步）继续，历史步骤仍可查且标记为第 1 代
+    s3 = c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 3}).get_json()["step"]
+    check("续接后第 3 步成功且使用第 2 代自定义会话",
+          s3["status"] == "ok" and s3["custom_generation"] == 2
+          and s3["default_generation"] == 1)
+    check("已跑步骤历史保留且记录第 1 代会话",
+          after["steps"][0]["custom_generation"] == 1
+          and len(after["steps"]) == 2)
+    check("续接后新会话仍读旧快照：补录包裹对两组不可见",
+          s3["custom"]["actual_rows"] == rows_snapshot
+          and s3["default"]["actual_rows"] == rows_snapshot,
+          f"基线 {rows_snapshot} -> 自定义 {s3['custom']['actual_rows']} / 默认 {s3['default']['actual_rows']}")
+    # 新会话预备语句执行计数从 1 开始：冷站第 1 次执行必为 Custom 计划
+    check("新会话预备语句计数重置：冷站首步仍是自定义计划+索引扫描",
+          s3["custom"]["plan_kind"] == "custom" and "Index" in s3["custom"]["scan_type"])
+    c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 4})
+    s5 = c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 5}).get_json()["step"]
+    check("续接后可一路跑完剩余步骤", s5["status"] == "ok"
+          and s5["custom_generation"] == 2)
+
+    # 默认组也失去原会话时，续接被拒绝并提示另开一轮
+    rid7 = c.post("/api/rounds", json={"sites": [10, 10]}).get_json()["round"]["id"]
+    rnd7 = manager.get(rid7)
+    c.post(f"/api/rounds/{rid7}/steps", json={"step_no": 1})
+    rnd7.force_close_custom()   # 自定义组先断
+    rnd7.force_close_default()  # 默认组（快照持有者）也断
+    states = c.post(f"/api/rounds/{rid7}/refresh-sessions").get_json()
+    check("两组断开后刷新状态均识别为 broken",
+          states["states"]["default"] == "broken"
+          and states["states"]["custom"] == "broken")
+    rej = c.post(f"/api/rounds/{rid7}/reconnect-custom")
+    check("默认组也断时续接被 409 拒绝并提示另开一轮",
+          rej.status_code == 409 and "另开一轮" in rej.get_json()["error"])
+    rej_round = c.get(f"/api/rounds/{rid7}").get_json()["round"]
+    check("拒绝事件已记录 reconnect_blocked",
+          any(ev["kind"] == "reconnect_blocked" for ev in rej_round["session_events"]))
+    rej_step = c.post(f"/api/rounds/{rid7}/steps", json={"step_no": 2})
+    check("默认组断开后步骤同样被拦截", rej_step.status_code == 409)
+
+    # 新会话准备失败：原因可提示、旧进度保留、可重试成功
+    rid8 = c.post("/api/rounds", json={"sites": [10, 10, 10]}).get_json()["round"]["id"]
+    rnd8 = manager.get(rid8)
+    c.post(f"/api/rounds/{rid8}/steps", json={"step_no": 1})
+    old_pid8 = c.get(f"/api/rounds/{rid8}").get_json()["round"]["groups"]["custom"]["backend_pid"]
+    rnd8.force_close_custom()
+    original_open = rnd8._open_custom_connection
+
+    def flaky_open():
+        flaky_open.calls += 1
+        if flaky_open.calls == 1:
+            raise RuntimeError("模拟新会话准备失败（演示）")
+        return original_open()
+
+    flaky_open.calls = 0
+    rnd8._open_custom_connection = flaky_open  # type: ignore[method-assign]
+    fail = c.post(f"/api/rounds/{rid8}/reconnect-custom")
+    check("准备失败返回 503 且提示原因",
+          fail.status_code == 503 and "准备失败" in fail.get_json()["error"])
+    fail_round = c.get(f"/api/rounds/{rid8}").get_json()["round"]
+    check("准备失败后状态仍 broken、历史进度保留、可重试",
+          fail_round["groups"]["custom"]["connection_state"] == "broken"
+          and len(fail_round["steps"]) == 1
+          and any(ev["kind"] == "reconnect_failed" for ev in fail_round["session_events"]))
+    check("准备失败不污染实例状态：仍显示旧会话 PID 与第 1 代",
+          fail_round["groups"]["custom"]["backend_pid"] == old_pid8
+          and fail_round["groups"]["custom"]["generation"] == 1)
+    retry = c.post(f"/api/rounds/{rid8}/reconnect-custom")
+    check("重试续接成功", retry.status_code == 200
+          and retry.get_json()["round"]["groups"]["custom"]["connection_state"] == "ready")
+    rnd8._open_custom_connection = original_open  # type: ignore[method-assign]
+    again = c.post(f"/api/rounds/{rid8}/steps", json={"step_no": 2})
+    check("重试成功后可继续下一步", again.status_code == 200)
+
+    # 服务端渲染包含续接控件与事件面板
+    sess_page = c.get(f"/rounds/{rid6}").get_data(as_text=True)
+    for token in ["续接自定义组", "模拟自定义组断连", 'id="sessions"',
+                  "session-events", "conn-badge", "组会话与续接"]:
+        check(f"轮次页包含 {token}", token in sess_page)
+    form_rec = c.post(f"/rounds/{rid8}/simulate-custom-disconnect", follow_redirects=False)
+    check("表单信号模拟在受限环境给出明确跳转（302，不静默成功）",
+          form_rec.status_code == 302 and "#sessions" in form_rec.headers["Location"])
 
     section("服务端渲染 / 表单 / 静态资源")
     check("GET / 200 且含预置按钮",

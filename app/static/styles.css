@@ -104,6 +104,7 @@ textarea:focus, input:focus { outline: 2px solid rgba(36, 86, 214, .25); border-
 .tag-empty { background: #eceff5; color: #5b6577; }
 .tag-ok { background: #e2f6ec; color: var(--success); }
 .tag-error { background: #fde3e0; color: var(--danger); }
+.tag-session { background: #ece7fb; color: #5b2bb8; }
 
 .explain-card p { margin: 0; color: #3c465c; font-size: 13.8px; }
 
@@ -143,6 +144,22 @@ textarea:focus, input:focus { outline: 2px solid rgba(36, 86, 214, .25); border-
 .inline-intake { display: flex; gap: 7px; align-items: center; margin-left: auto; flex-wrap: wrap; }
 .inline-intake input[type=number] { width: 86px; padding: 8px 10px; }
 .inline-intake input[type=text] { width: 190px; padding: 8px 10px; }
+
+/* 组会话与续接 */
+.conn-badge { padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.conn-ready { background: #dff3e9; color: #0c6b4c; border: 1px solid #a9ddc6; }
+.conn-broken { background: #fde3e0; color: #a12b1e; border: 1px solid #f0b4ad; }
+.session-panel { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-top: 14px; background: #fbfcff; }
+.card-inner { background: #fbfcff; }
+.session-panel-head h2 { font-size: 16px; margin: 0 0 2px; }
+.session-actions { margin-top: 10px; }
+.session-hint { flex: 1 1 260px; }
+.session-events { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; max-height: 210px; overflow: auto; }
+.session-events li { display: flex; gap: 9px; align-items: baseline; font-size: 12.8px; background: #fff; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; }
+.ev-kind { flex: 0 0 auto; font-weight: 800; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #eef1f6; color: #475467; }
+.ev-custom_reconnected { background: #e2f6ec; color: var(--success); }
+.ev-custom_broken, .ev-default_broken, .ev-reconnect_blocked, .ev-reconnect_failed { background: #fde3e0; color: var(--danger); }
+.ev-step_blocked { background: var(--warn-bg); color: #9a6408; }
 
 /* steps */
 .steps { display: grid; gap: 14px; margin: 18px 0; }

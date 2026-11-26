@@ -182,6 +182,69 @@ def api_reset(round_id: str):
     return jsonify({"ok": True, "round": round_obj.to_dict()})
 
 
+@api.post("/rounds/<round_id>/reconnect-custom")
+def api_reconnect_custom(round_id: str):
+    """续接强制自定义组：新会话准备好才替换旧会话，失败则保留进度可重试。"""
+    round_obj = manager.get(round_id)
+    if round_obj is None:
+        return jsonify({"ok": False, "error": "轮次不存在或已随服务重启清空"}), 404
+    try:
+        info = round_obj.reconnect_custom()
+    except RoundError as exc:
+        return jsonify({"ok": False, "error": exc.message}), exc.http_status
+    return jsonify({"ok": True, "reconnect": info, "round": round_obj.to_dict()})
+
+
+@api.post("/rounds/<round_id>/simulate-custom-disconnect")
+def api_simulate_custom_disconnect(round_id: str):
+    """演示用：终止自定义组后端，模拟长连接在两步之间断开。"""
+    round_obj = manager.get(round_id)
+    if round_obj is None:
+        return jsonify({"ok": False, "error": "轮次不存在或已随服务重启清空"}), 404
+    try:
+        info = round_obj.terminate_custom_backend()
+    except RoundError as exc:
+        return jsonify({"ok": False, "error": exc.message}), exc.http_status
+    return jsonify({"ok": True, "disconnect": info, "round": round_obj.to_dict()})
+
+
+@api.post("/rounds/<round_id>/force-custom-disconnect")
+def api_force_custom_disconnect(round_id: str):
+    """本地直接关闭自定义组连接来模拟断连（不依赖进程信号）。
+
+    用于禁止 kill(2) 的受限环境与自动化测试；常规 Docker 演示使用
+    ``simulate-custom-disconnect`` 走真实的 ``pg_terminate_backend``。
+    """
+    round_obj = manager.get(round_id)
+    if round_obj is None:
+        return jsonify({"ok": False, "error": "轮次不存在或已随服务重启清空"}), 404
+    try:
+        info = round_obj.force_close_custom()
+    except RoundError as exc:
+        return jsonify({"ok": False, "error": exc.message}), exc.http_status
+    return jsonify({"ok": True, "disconnect": info, "round": round_obj.to_dict()})
+
+
+@api.post("/rounds/<round_id>/force-default-disconnect")
+def api_force_default_disconnect(round_id: str):
+    """本地关闭默认组连接（模拟快照持有者丢失），仅供演练 / 自动化测试。"""
+    round_obj = manager.get(round_id)
+    if round_obj is None:
+        return jsonify({"ok": False, "error": "轮次不存在或已随服务重启清空"}), 404
+    info = round_obj.force_close_default()
+    return jsonify({"ok": True, "disconnect": info, "round": round_obj.to_dict()})
+
+
+@api.post("/rounds/<round_id>/refresh-sessions")
+def api_refresh_sessions(round_id: str):
+    """探测两条长连接的存活状态并返回最新组状态。"""
+    round_obj = manager.get(round_id)
+    if round_obj is None:
+        return jsonify({"ok": False, "error": "轮次不存在或已随服务重启清空"}), 404
+    states = round_obj.refresh_states()
+    return jsonify({"ok": True, "states": states, "round": round_obj.to_dict()})
+
+
 @api.delete("/rounds/<round_id>")
 def api_delete(round_id: str):
     manager.delete(round_id)
@@ -328,6 +391,48 @@ def form_reset(round_id: str):
     return redirect(url_for("pages.round_detail", round_id=round_obj.id))
 
 
+@pages.post("/rounds/<round_id>/reconnect-custom")
+def form_reconnect_custom(round_id: str):
+    round_obj = manager.get(round_id)
+    if round_obj is None:
+        flash("轮次不存在或已随服务重启清空", "error")
+        return redirect(url_for("pages.index"))
+    try:
+        info = round_obj.reconnect_custom()
+        flash(
+            "自定义组已续接：新会话 PID {pid}（第 {gen} 代），仍读取轮次开始时的"
+            "同一份快照，可从下一步继续。".format(
+                pid=info["backend_pid"], gen=info["generation"]
+            ),
+            "success",
+        )
+    except RoundError as exc:
+        flash(exc.message, "error")
+    return redirect(
+        url_for("pages.round_detail", round_id=round_id) + "#sessions"
+    )
+
+
+@pages.post("/rounds/<round_id>/simulate-custom-disconnect")
+def form_simulate_custom_disconnect(round_id: str):
+    round_obj = manager.get(round_id)
+    if round_obj is None:
+        flash("轮次不存在或已随服务重启清空", "error")
+        return redirect(url_for("pages.index"))
+    try:
+        info = round_obj.terminate_custom_backend()
+        flash(
+            "已终止自定义组后端 PID {pid}：长连接在两步之间断开，请点击"
+            "“续接自定义组”后再执行下一步。".format(pid=info["backend_pid"]),
+            "error",
+        )
+    except RoundError as exc:
+        flash(exc.message, "error")
+    return redirect(
+        url_for("pages.round_detail", round_id=round_id) + "#sessions"
+    )
+
+
 @pages.post("/packages")
 def form_add_package():
     site_raw = (request.form.get("site_no") or "").strip()
@@ -375,6 +480,10 @@ def create_app() -> Flask:
                     "POST /api/rounds/<id>/steps",
                     "POST /api/rounds/<id>/run-all",
                     "POST /api/rounds/<id>/reset",
+                    "POST /api/rounds/<id>/reconnect-custom",
+                    "POST /api/rounds/<id>/simulate-custom-disconnect",
+                    "POST /api/rounds/<id>/force-custom-disconnect",
+                    "POST /api/rounds/<id>/refresh-sessions",
                     "GET  /api/rounds/<id>/drift",
                     "POST /api/packages",
                     "GET  /api/packages",
