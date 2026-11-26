@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}冷热站点 · 待分拣查询计划重放台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="{{ url_for('pages.index') }}">
+      <span class="brand-mark">PG</span>
+      <span>
+        <strong>冷热站点计划重放台</strong>
+        <small>同一条待分拣查询 · 默认计划 vs 强制自定义计划</small>
+      </span>
+    </a>
+    <div class="topbar-right">
+      <span id="health-badge" class="badge badge-muted" data-check-url="{{ url_for('health') }}">检查数据库…</span>
+      <a class="btn btn-ghost" href="/api">API</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes">
+        {% for category, message in messages %}
+          <div class="flash flash-{{ category }}" role="alert">{{ message }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="wrap footer">
+  <span>Flask + PostgreSQL 16 · Docker Compose 一键启动</span>
+  <span>共享块访问量 = Shared Hit Blocks + Shared Read Blocks</span>
+</footer>
+<script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>

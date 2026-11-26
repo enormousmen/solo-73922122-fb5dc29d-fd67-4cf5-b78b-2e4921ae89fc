@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1>长连接上的默认计划，从第 6 次执行开始可能多扫数据</h1>
+  <p class="lede">
+    热站 <b>1 号北部枢纽</b>有 20 万件待分拣包裹，冷站 <b>10 号老城网点</b>只有 12 件。
+    两组各在一条长连接上复用同一条预备语句、读取同一个已提交快照：
+    默认策略（<code>plan_cache_mode=auto</code>）对照强制自定义计划
+    （<code>force_custom_plan</code>），按你给出的站点顺序逐步执行，每步只跑一次。
+  </p>
+</section>
+
+<div class="grid grid-setup">
+  <section class="card" id="setup-card">
+    <h2>① 选择要重放的站点号</h2>
+    <p class="hint">最多 {{ max_sites }} 个，允许重复；顺序就是执行顺序。建议直接使用能稳定演示计划差异的预置序列。</p>
+
+    <div class="preset-box">
+      <div class="preset-sequence" id="preset-sequence">
+        {% for s in preset %}
+          <span class="site-chip site-chip-{{ 'hot' if s == 1 else 'cold' }}">{{ s }}</span>
+        {% endfor %}
+      </div>
+      <div class="row-actions">
+        <button type="button" class="btn btn-primary" id="preset-fill"
+                data-preset="{{ preset_text }}">填入演示序列（5 次热站 + 7 次冷站）</button>
+      </div>
+      <p class="hint">前 5 次重复热站 1，让默认预备语句完成自定义计划预热；第 6 次起默认组可能固化为扫描整表的通用计划。</p>
+    </div>
+
+    <form method="post" action="{{ url_for('pages.form_create_round') }}" id="create-form">
+      <label class="field-label" for="sites-text">手填站点号（逗号 / 空格 / 换行分隔，至多 {{ max_sites }} 个，可重复）</label>
+      <textarea id="sites-text" name="sites_text" rows="3"
+                placeholder="例如：1,1,1,1,1,10,10,10,10,10,10,10"></textarea>
+      <div class="editor-bar">
+        <div class="quick-sites" id="quick-sites">
+          {% for e in explore %}
+            <button type="button" class="chip-add" data-site="{{ e.site_no }}">＋ {{ e.label }}</button>
+          {% endfor %}
+        </div>
+        <span class="counter" id="site-count">0 / {{ max_sites }}</span>
+      </div>
+      <div class="row-actions">
+        <button type="submit" class="btn btn-primary btn-lg" id="start-replay">开始新一轮重放（空历史）</button>
+        <button type="button" class="btn btn-ghost" id="clear-sites">清空</button>
+      </div>
+      <div class="error-reason" id="form-error" hidden role="alert"></div>
+    </form>
+  </section>
+
+  <aside class="card">
+    <h2>② 值班员补录包裹</h2>
+    <p class="hint">补录会立即提交到数据库；重放轮次仍读取开始时导出的已提交快照，因此重放计数不会变化。</p>
+    <form method="post" action="{{ url_for('pages.form_add_package') }}" class="intake-form">
+      <input type="hidden" name="next" value="{{ url_for('pages.index') }}">
+      <label class="field-label" for="package-site">站点号</label>
+      <input id="package-site" name="site_no" type="number" value="10" required>
+      <label class="field-label" for="package-sender">寄件人（可选）</label>
+      <input id="package-sender" name="sender" type="text" maxlength="120" placeholder="例如：窗口补录">
+      <button type="submit" class="btn btn-success" id="add-package">补录一件待分拣包裹</button>
+    </form>
+
+    <h3 class="mt">站点名录</h3>
+    <table class="table">
+      <thead><tr><th>站点</th><th>名称</th><th>类型</th><th>说明</th></tr></thead>
+      <tbody>
+      {% for d in directory %}
+        <tr>
+          <td><b>{{ d.site_no }}</b></td>
+          <td>{{ d.site_name }}</td>
+          <td><span class="tag tag-{{ d.kind }}">{{ {'hot':'热站','cold':'冷站','empty':'新站/空'}.get(d.kind, d.kind) }}</span></td>
+          <td class="muted">{{ d.note }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="4" class="muted">数据库连接中或名录不可用（不影响页面加载）。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </aside>
+</div>
+
+<section class="card explain-card">
+  <h2>你将在每一步看到</h2>
+  <div class="grid grid-4">
+    <div><h3>实际计划类型</h3><p>从 EXPLAIN 输出判别该次执行用的是<b>自定义计划（Custom）</b>还是<b>通用计划（Generic，条件中保留 <code>$1</code>）</b>。</p></div>
+    <div><h3>扫描方式</h3><p>顺序扫描 / 索引扫描 / 仅索引扫描 / 位图扫描，以及使用的索引名。</p></div>
+    <div><h3>返回行数</h3><p><code>EXPLAIN ANALYZE</code> 中顶层节点的 Actual Rows，即该步真实返回的包裹数。</p></div>
+    <div><h3>共享块访问量</h3><p>共享块访问量（命中加读取）= Shared Hit Blocks + Shared Read Blocks；默认组更高的步骤会被高亮标出。任一步失败则展示原因，且整轮不给比较结论。</p></div>
+  </div>
+</section>
+{% endblock %}

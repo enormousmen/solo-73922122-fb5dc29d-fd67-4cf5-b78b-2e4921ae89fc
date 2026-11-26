@@ -1,0 +1,83 @@
+{# 服务端渲染单个步骤；static/app.js 中的 stepCardHtml() 保持相同结构与类名 #}
+{% macro plan_kind_label(kind) -%}
+{%- if kind == 'generic' -%}通用计划 Generic
+{%- elif kind == 'custom' -%}自定义计划 Custom
+{%- else -%}未知计划类型
+{%- endif -%}
+{%- endmacro %}
+
+{% macro group_panel(g, title, role) %}
+<section class="plan-panel plan-{{ role }}">
+  <h4>{{ title }}</h4>
+  {% if g.status == 'error' %}
+    <div class="error-reason" role="alert">
+      <b>数据库执行失败{% if g.sqlstate %}（{{ g.sqlstate }}）{% endif %}：</b>{{ g.error }}
+    </div>
+  {% else %}
+    <div class="badge-row">
+      <span class="inline-label">计划类型</span>
+      <span class="badge badge-kind-{{ g.plan_kind }}" data-testid="plan-kind">{{ plan_kind_label(g.plan_kind) }}</span>
+    </div>
+    <div class="badge-row">
+      <span class="inline-label">扫描方式</span>
+      <span class="badge badge-scan" data-testid="scan-type">{{ g.scan_type_zh }} · {{ g.scan_type }}</span>
+      <span class="badge badge-node" data-testid="top-node">顶层节点 {{ g.top_node }}</span>
+    </div>
+    {% if g.index_name %}
+      <div class="index-name">使用索引 <code>{{ g.index_name }}</code></div>
+    {% endif %}
+    <dl class="metrics">
+      <div class="metric">
+        <dt>返回行数</dt>
+        <dd class="metric-rows" data-testid="rows">{{ g.actual_rows }}</dd>
+      </div>
+      <div class="metric metric-highlight">
+        <dt>共享块访问量（命中 + 读取）</dt>
+        <dd class="metric-blocks" data-testid="blocks">{{ g.shared_blocks }}</dd>
+      </div>
+      <div class="metric">
+        <dt>命中 / 读取</dt>
+        <dd>{{ g.shared_hit }} / {{ g.shared_read }}</dd>
+      </div>
+      <div class="metric">
+        <dt>实际执行耗时</dt>
+        <dd>{{ g.execution_ms }} ms</dd>
+      </div>
+    </dl>
+  {% endif %}
+</section>
+{% endmacro %}
+
+{% macro step_card(s) %}
+<article class="step-card step-row {% if s.status == 'error' %}step-error{% endif %} {% if s.default_more_blocks %}step-more{% endif %}"
+         id="step-{{ s.step_no }}" data-step-no="{{ s.step_no }}" data-testid="step-row">
+  <header class="step-head">
+    <div class="step-title">
+      <span class="step-no">第 {{ s.step_no }} 步</span>
+      <span class="site-badge">站点 <b>{{ s.site_raw }}</b></span>
+      {% if not s.input_valid %}<span class="tag tag-error">非整数输入</span>{% endif %}
+      {% if s.status == 'error' %}
+        <span class="tag tag-error">执行失败</span>
+      {% else %}
+        <span class="tag tag-ok">两组均执行成功</span>
+      {% endif %}
+    </div>
+    {% if s.default_more_blocks %}
+      <span class="badge badge-more" data-testid="more-badge">
+        ▲ 默认组访问更多共享块（多 {{ s.block_difference }}）
+      </span>
+    {% endif %}
+  </header>
+
+  {% if s.error %}
+    <div class="error-reason step-error-reason" role="alert" data-testid="step-error">
+      <b>失败原因：</b>{{ s.error }}
+    </div>
+  {% endif %}
+
+  <div class="compare-grid">
+    {{ group_panel(s.default, '默认策略 · replay_default（auto）', 'default') }}
+    {{ group_panel(s.custom, '强制自定义 · replay_custom（force_custom_plan）', 'custom') }}
+  </div>
+</article>
+{% endmacro %}

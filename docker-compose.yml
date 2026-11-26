@@ -1,0 +1,49 @@
+services:
+  db:
+    image: postgres:16
+    container_name: replay-lab-db
+    environment:
+      POSTGRES_USER: sortlab
+      POSTGRES_PASSWORD: sortlab
+      POSTGRES_DB: sortlab
+    ports:
+      # 暴露出来仅为方便宿主机核对数据 / 预备语句；应用通过内网服务名 db 连接
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sortlab -d sortlab"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    restart: unless-stopped
+
+  web:
+    build: .
+    container_name: replay-lab-web
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: sortlab
+      PGPASSWORD: sortlab
+      PGDATABASE: sortlab
+      PORT: "5000"
+      WAIT_FOR_DB: "1"
+    ports:
+      # 同时映射 Flask 惯例端口 5000 与常见平台端口 8000，容器内统一监听 5000
+      - "5000:5000"
+      - "8000:5000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 6s
+      retries: 24
+      start_period: 12s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

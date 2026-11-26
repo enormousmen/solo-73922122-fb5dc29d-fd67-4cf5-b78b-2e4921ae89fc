@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% from "_macros.html" import step_card %}
+{% block title %}重放轮次 {{ r.id }} · 冷热站点计划重放台{% endblock %}
+{% block content %}
+
+<section class="round-head card" id="board-top" data-round-id="{{ r.id }}">
+  <div class="round-title-row">
+    <div>
+      <h1>重放轮次 <code>{{ r.id }}</code></h1>
+      <p class="hint">
+        共 {{ r.total }} 个站点 · 已执行 <b id="executed-count">{{ r.executed_count }}</b>/{{ r.total }}
+        · 新一轮从空历史开始，每个输入只执行一次
+      </p>
+    </div>
+    <a class="btn btn-ghost" href="{{ url_for('pages.index') }}">＋ 用新站点开新一轮</a>
+  </div>
+
+  <div class="progress" aria-label="执行进度">
+    <div class="progress-bar" id="progress-bar" style="width: {{ (r.executed_count / r.total * 100) if r.total else 0 }}%"></div>
+  </div>
+
+  <div class="round-meta-grid">
+    <div class="meta-box">
+      <span class="meta-label">共享已提交快照</span>
+      <code id="snapshot-id">{{ r.snapshot_id }}</code>
+      <span class="muted">快照内包裹总数 <b id="snapshot-total">{{ r.snapshot_total }}</b></span>
+    </div>
+    <div class="meta-box">
+      <span class="meta-label">默认组长连接 / 预备语句</span>
+      <span>PID {{ r.groups.default.backend_pid }} · <code>{{ r.groups.default.prepared_statement }}</code></span>
+      <span class="muted">{{ r.groups.default.plan_cache_mode }}</span>
+    </div>
+    <div class="meta-box">
+      <span class="meta-label">自定义组长连接 / 预备语句</span>
+      <span>PID {{ r.groups.custom.backend_pid }} · <code>{{ r.groups.custom.prepared_statement }}</code></span>
+      <span class="muted">{{ r.groups.custom.plan_cache_mode }}</span>
+    </div>
+    <div class="meta-box drift-box">
+      <span class="meta-label">网页实时已提交包裹数</span>
+      <span><b id="live-total">{{ live.live_total if live else '—' }}</b>
+        <span class="drift" id="drift-text"></span>
+      </span>
+      <span class="muted">补录并提交后该值增长，但本重放快照不变</span>
+    </div>
+  </div>
+
+  <div class="action-bar">
+    <form method="post" action="{{ url_for('pages.form_step', round_id=r.id) }}" id="step-form">
+      <button type="submit" class="btn btn-primary btn-lg" id="next-step"
+              {% if r.finished %}disabled{% endif %}
+              data-next-step="{{ r.next_step or '' }}">
+        {% if r.finished %}全部步骤已执行完{% else %}下一步：执行第 {{ r.next_step }} 步（站点 {{ r.sites[r.next_step-1].raw }}）{% endif %}
+      </button>
+    </form>
+    <button type="button" class="btn btn-accent" id="auto-play" {% if r.finished %}disabled{% endif %}>自动逐步播放</button>
+    <form method="post" action="{{ url_for('pages.form_run_all', round_id=r.id) }}">
+      <button type="submit" class="btn btn-ghost" id="run-all" {% if r.finished %}disabled{% endif %}>一次跑完剩余步骤</button>
+    </form>
+    <form method="post" action="{{ url_for('pages.form_reset', round_id=r.id) }}">
+      <button type="submit" class="btn btn-danger-ghost" id="reset-round">清空历史并重启本轮</button>
+    </form>
+
+    <form method="post" action="{{ url_for('pages.form_add_package') }}" class="inline-intake" id="inline-intake">
+      <input type="hidden" name="next" value="{{ request.path }}">
+      <input type="number" name="site_no" value="10" aria-label="补录站点号" required>
+      <input type="text" name="sender" placeholder="补录寄件人（可选）" maxlength="120">
+      <button type="submit" class="btn btn-success" id="add-package-round">补录包裹</button>
+    </form>
+  </div>
+</section>
+
+<section id="steps" class="steps" aria-live="polite">
+  {% for s in r.steps %}{{ step_card(s) }}{% endfor %}
+</section>
+
+<section class="card conclusion" id="conclusion" data-state="{{ r.conclusion_state }}">
+  <h2>整轮比较结论</h2>
+  {% if r.conclusion_state == 'ready' and r.conclusion %}
+    <div class="conclusion-ok" data-testid="conclusion">
+      <p class="conclusion-summary">{{ r.conclusion.summary }}</p>
+      <div class="conclusion-facts">
+        <span class="badge badge-kind-custom">默认组自定义计划步骤：{{ r.conclusion.custom_default_steps | join('、') or '无' }}</span>
+        <span class="badge badge-kind-generic">默认组通用计划步骤：{{ r.conclusion.generic_default_steps | join('、') or '无' }}</span>
+        <span class="badge badge-more">默认组多扫共享块的步骤：{{ r.conclusion.marked_step_numbers | join('、') or '无' }}（共 {{ r.conclusion.marked_count }} 步）</span>
+      </div>
+    </div>
+  {% elif r.conclusion_state == 'withheld' %}
+    <div class="conclusion-withheld" data-testid="conclusion-withheld" role="alert">
+      <b>任一步失败：显示原因，整轮不给比较结论。</b>
+      <p class="error-reason" data-testid="conclusion-reason">{{ r.conclusion_message }}</p>
+    </div>
+  {% else %}
+    <p class="conclusion-pending muted" data-testid="conclusion-pending">{{ r.conclusion_message }}</p>
+  {% endif %}
+</section>
+
+<script id="round-data" type="application/json">{{ r | tojson }}</script>
+{% endblock %}
